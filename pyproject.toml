@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "upvotepulse"
+version = "0.1.0"
+description = "Official sync and async Python SDK and webhook verifier for the UpvotePulse read-only Reddit public data and monitoring API."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "UpvotePulse", email = "support@upvotepulse.com" }]
+keywords = ["reddit", "reddit-api", "reddit-rss", "webhook", "atom", "monitoring", "upvotepulse"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Typing :: Typed",
+]
+dependencies = ["httpx>=0.27"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.urls]
+Homepage = "https://upvotepulse.com/"
+Documentation = "https://upvotepulse.com/docs/"
+Repository = "https://github.com/upvotepulse/upvotepulse-python"
+OpenAPI = "https://upvotepulse.com/openapi.json"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/upvotepulse"]
