@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -8,41 +9,171 @@ from .exceptions import UpvotePulseAPIError
 
 DEFAULT_BASE_URL = "https://upvotepulse.com"
 
+MonitorCadenceSeconds = Literal[120, 300, 900, 1800]
+MonitorEventFormat = Literal["json", "jsonl", "csv"]
+
+VALID_MONITOR_CADENCE_SECONDS = (120, 300, 900, 1800)
+VALID_MONITOR_EVENT_FORMATS = ("json", "jsonl", "csv")
+
 
 def _compact(params: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in params.items() if v is not None and v != ""}
 
 
+def _parse_int_header(value: str) -> Any:
+    stripped = value.strip()
+    try:
+        return int(stripped)
+    except ValueError:
+        return stripped
+
+
+def _build_header_meta(resp: httpx.Response) -> Dict[str, Any]:
+    meta: Dict[str, Any] = {}
+    cache_status = resp.headers.get("X-Cache")
+    if cache_status is not None:
+        meta["cache_status"] = cache_status
+    credits_charged = resp.headers.get("X-Credits-Charged")
+    if credits_charged is not None:
+        meta["credits_charged"] = _parse_int_header(credits_charged)
+    credits_remaining = resp.headers.get("X-Credits-Remaining")
+    if credits_remaining is not None:
+        meta["credits_remaining"] = _parse_int_header(credits_remaining)
+    request_id = resp.headers.get("X-Request-Id")
+    if request_id is not None:
+        meta["request_id"] = request_id
+    return meta
+
+
+def _raise_for_error(resp: httpx.Response) -> None:
+    code: Optional[str] = None
+    message = ""
+    request_id = resp.headers.get("X-Request-Id")
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = None
+
+    if isinstance(payload, dict):
+        error_obj = payload.get("error")
+        if isinstance(error_obj, dict):
+            raw_code = error_obj.get("code")
+            code = str(raw_code) if raw_code is not None and raw_code != "" else None
+            raw_message = error_obj.get("message")
+            message = str(raw_message) if raw_message is not None else ""
+            raw_req_id = error_obj.get("request_id")
+            if raw_req_id:
+                request_id = str(raw_req_id)
+        else:
+            raw_code = payload.get("code") or (
+                error_obj if isinstance(error_obj, str) else None
+            )
+            code = str(raw_code) if raw_code is not None and raw_code != "" else None
+            raw_message = payload.get("message")
+            message = str(raw_message) if raw_message is not None else ""
+
+        if not request_id:
+            meta_obj = payload.get("meta")
+            if isinstance(meta_obj, dict) and meta_obj.get("request_id"):
+                request_id = str(meta_obj["request_id"])
+
+    raise UpvotePulseAPIError(
+        status_code=resp.status_code,
+        message=message,
+        code=code,
+        request_id=request_id,
+        raw_body=resp.text,
+    )
+
+
 def _parse_response(resp: httpx.Response) -> Dict[str, Any]:
     if resp.status_code < 200 or resp.status_code >= 300:
-        code = None
-        message = ""
-        try:
-            payload = resp.json()
-            if isinstance(payload, dict):
-                code = payload.get("code") or payload.get("error")
-                message = str(payload.get("message") or "")
-        except ValueError:
-            pass
-        raise UpvotePulseAPIError(
-            status_code=resp.status_code,
-            message=message,
-            code=str(code) if code else None,
-            request_id=resp.headers.get("X-Request-Id"),
-            raw_body=resp.text,
-        )
-    data = resp.json()
-    if isinstance(data, dict):
-        return {
-            "data": data,
-            "meta": {
-                "cache_status": resp.headers.get("X-Cache"),
-                "credits_used": resp.headers.get("X-Credits-Used"),
-                "credits_remaining": resp.headers.get("X-Credits-Remaining"),
-                "request_id": resp.headers.get("X-Request-Id"),
-            },
-        }
-    return {"data": data, "meta": {}}
+        _raise_for_error(resp)
+    header_meta = _build_header_meta(resp)
+    payload = resp.json()
+    if (
+        isinstance(payload, dict)
+        and "data" in payload
+        and set(payload.keys()).issubset({"data", "meta"})
+    ):
+        merged_meta: Dict[str, Any] = dict(header_meta)
+        body_meta = payload.get("meta")
+        if isinstance(body_meta, dict):
+            merged_meta.update(body_meta)
+        return {"data": payload["data"], "meta": merged_meta}
+    return {"data": payload, "meta": header_meta}
+
+
+def _parse_text_response(resp: httpx.Response, response_format: str) -> Dict[str, Any]:
+    if resp.status_code < 200 or resp.status_code >= 300:
+        _raise_for_error(resp)
+    meta = _build_header_meta(resp)
+    meta["format"] = response_format
+    truncated_header = resp.headers.get("X-Truncated")
+    if truncated_header is not None:
+        lowered = truncated_header.strip().lower()
+        if lowered == "true":
+            meta["truncated"] = True
+        elif lowered == "false":
+            meta["truncated"] = False
+    next_cursor = resp.headers.get("X-Next-Cursor")
+    if next_cursor is not None:
+        meta["next_cursor"] = next_cursor
+    content_type = resp.headers.get("Content-Type")
+    if content_type is not None:
+        meta["content_type"] = content_type
+    return {"data": resp.text, "meta": meta}
+
+
+def _validate_cadence_seconds(value: Any) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value not in VALID_MONITOR_CADENCE_SECONDS
+    ):
+        raise ValueError("cadence_seconds must be one of 120, 300, 900, or 1800.")
+    return value
+
+
+def _prepare_monitor_payload(
+    payload: Dict[str, Any],
+    cadence_seconds: Optional[MonitorCadenceSeconds],
+) -> Dict[str, Any]:
+    body = dict(payload)
+    if cadence_seconds is not None:
+        body["cadence_seconds"] = _validate_cadence_seconds(cadence_seconds)
+    elif "cadence_seconds" in body and body["cadence_seconds"] is not None:
+        _validate_cadence_seconds(body["cadence_seconds"])
+    return body
+
+
+def _validate_path_id(value: str, label: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{label} must be a non-empty string.")
+    return quote(cleaned, safe="")
+
+
+def _validate_event_format(response_format: Optional[str]) -> str:
+    if response_format is None:
+        return "json"
+    if response_format not in VALID_MONITOR_EVENT_FORMATS:
+        raise ValueError("format must be one of 'json', 'jsonl', or 'csv'.")
+    return response_format
+
+
+def _monitor_events_headers(response_format: str) -> Optional[Dict[str, str]]:
+    if response_format == "jsonl":
+        return {"Accept": "application/x-ndjson, application/json"}
+    if response_format == "csv":
+        return {"Accept": "text/csv, application/json"}
+    return None
+
+
+def _validate_expected_replay_count(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= 2):
+        raise ValueError("expected_replay_count must be an integer between 0 and 2.")
+    return value
 
 
 class UpvotePulseClient:
@@ -177,13 +308,48 @@ class UpvotePulseClient:
     def list_monitors(self) -> Dict[str, Any]:
         return _parse_response(self._client.get("/v1/reddit/monitors"))
 
+    def create_monitor(
+        self,
+        payload: Dict[str, Any],
+        *,
+        cadence_seconds: Optional[MonitorCadenceSeconds] = None,
+    ) -> Dict[str, Any]:
+        body = _prepare_monitor_payload(payload, cadence_seconds)
+        return _parse_response(self._client.post("/v1/reddit/monitors", json=body))
+
+    def update_monitor(
+        self,
+        monitor_id: str,
+        payload: Dict[str, Any],
+        *,
+        cadence_seconds: Optional[MonitorCadenceSeconds] = None,
+    ) -> Dict[str, Any]:
+        encoded_id = _validate_path_id(monitor_id, "monitor_id")
+        body = _prepare_monitor_payload(payload, cadence_seconds)
+        return _parse_response(
+            self._client.patch(f"/v1/reddit/monitors/{encoded_id}", json=body)
+        )
+
+    def delete_monitor(self, monitor_id: str) -> Dict[str, Any]:
+        encoded_id = _validate_path_id(monitor_id, "monitor_id")
+        return _parse_response(
+            self._client.delete(f"/v1/reddit/monitors/{encoded_id}")
+        )
+
     def list_monitor_events(
         self,
         monitor_id: Optional[str] = None,
         since: Optional[str] = None,
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
+        format: Optional[MonitorEventFormat] = None,
     ) -> Dict[str, Any]:
+        """List deduplicated monitor events or export archive pages (`jsonl`/`csv`).
+
+        For `format="jsonl"` or `format="csv"`, `data` is the raw text body and
+        `meta` includes `format`, `truncated`, `next_cursor`, and `content_type`.
+        """
+        resolved_format = _validate_event_format(format)
         resp = self._client.get(
             "/v1/reddit/monitors/events",
             params=_compact(
@@ -192,14 +358,18 @@ class UpvotePulseClient:
                     "since": since,
                     "limit": limit,
                     "cursor": cursor,
+                    "format": format,
                 }
             ),
+            headers=_monitor_events_headers(resolved_format),
         )
+        if resolved_format in ("jsonl", "csv"):
+            return _parse_text_response(resp, resolved_format)
         return _parse_response(resp)
 
     def list_monitor_deliveries(
         self,
-        monitor_id: Optional[str] = None,
+        rule_id: Optional[str] = None,
         status: Optional[str] = None,
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
@@ -208,7 +378,7 @@ class UpvotePulseClient:
             "/v1/reddit/monitors/deliveries",
             params=_compact(
                 {
-                    "monitor_id": monitor_id,
+                    "rule_id": rule_id,
                     "status": status,
                     "limit": limit,
                     "cursor": cursor,
@@ -216,6 +386,20 @@ class UpvotePulseClient:
             ),
         )
         return _parse_response(resp)
+
+    def replay_monitor_delivery(
+        self,
+        delivery_id: str,
+        expected_replay_count: int,
+    ) -> Dict[str, Any]:
+        encoded_id = _validate_path_id(delivery_id, "delivery_id")
+        replay_count = _validate_expected_replay_count(expected_replay_count)
+        return _parse_response(
+            self._client.post(
+                f"/v1/reddit/monitors/deliveries/{encoded_id}/replay",
+                json={"expected_replay_count": replay_count},
+            )
+        )
 
     def preview_monitor(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return _parse_response(self._client.post("/v1/reddit/monitors/preview", json=payload))
@@ -353,13 +537,48 @@ class AsyncUpvotePulseClient:
     async def list_monitors(self) -> Dict[str, Any]:
         return _parse_response(await self._client.get("/v1/reddit/monitors"))
 
+    async def create_monitor(
+        self,
+        payload: Dict[str, Any],
+        *,
+        cadence_seconds: Optional[MonitorCadenceSeconds] = None,
+    ) -> Dict[str, Any]:
+        body = _prepare_monitor_payload(payload, cadence_seconds)
+        return _parse_response(await self._client.post("/v1/reddit/monitors", json=body))
+
+    async def update_monitor(
+        self,
+        monitor_id: str,
+        payload: Dict[str, Any],
+        *,
+        cadence_seconds: Optional[MonitorCadenceSeconds] = None,
+    ) -> Dict[str, Any]:
+        encoded_id = _validate_path_id(monitor_id, "monitor_id")
+        body = _prepare_monitor_payload(payload, cadence_seconds)
+        return _parse_response(
+            await self._client.patch(f"/v1/reddit/monitors/{encoded_id}", json=body)
+        )
+
+    async def delete_monitor(self, monitor_id: str) -> Dict[str, Any]:
+        encoded_id = _validate_path_id(monitor_id, "monitor_id")
+        return _parse_response(
+            await self._client.delete(f"/v1/reddit/monitors/{encoded_id}")
+        )
+
     async def list_monitor_events(
         self,
         monitor_id: Optional[str] = None,
         since: Optional[str] = None,
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
+        format: Optional[MonitorEventFormat] = None,
     ) -> Dict[str, Any]:
+        """List deduplicated monitor events or export archive pages (`jsonl`/`csv`).
+
+        For `format="jsonl"` or `format="csv"`, `data` is the raw text body and
+        `meta` includes `format`, `truncated`, `next_cursor`, and `content_type`.
+        """
+        resolved_format = _validate_event_format(format)
         resp = await self._client.get(
             "/v1/reddit/monitors/events",
             params=_compact(
@@ -368,14 +587,18 @@ class AsyncUpvotePulseClient:
                     "since": since,
                     "limit": limit,
                     "cursor": cursor,
+                    "format": format,
                 }
             ),
+            headers=_monitor_events_headers(resolved_format),
         )
+        if resolved_format in ("jsonl", "csv"):
+            return _parse_text_response(resp, resolved_format)
         return _parse_response(resp)
 
     async def list_monitor_deliveries(
         self,
-        monitor_id: Optional[str] = None,
+        rule_id: Optional[str] = None,
         status: Optional[str] = None,
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
@@ -384,7 +607,7 @@ class AsyncUpvotePulseClient:
             "/v1/reddit/monitors/deliveries",
             params=_compact(
                 {
-                    "monitor_id": monitor_id,
+                    "rule_id": rule_id,
                     "status": status,
                     "limit": limit,
                     "cursor": cursor,
@@ -393,5 +616,21 @@ class AsyncUpvotePulseClient:
         )
         return _parse_response(resp)
 
+    async def replay_monitor_delivery(
+        self,
+        delivery_id: str,
+        expected_replay_count: int,
+    ) -> Dict[str, Any]:
+        encoded_id = _validate_path_id(delivery_id, "delivery_id")
+        replay_count = _validate_expected_replay_count(expected_replay_count)
+        return _parse_response(
+            await self._client.post(
+                f"/v1/reddit/monitors/deliveries/{encoded_id}/replay",
+                json={"expected_replay_count": replay_count},
+            )
+        )
+
     async def preview_monitor(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        return _parse_response(await self._client.post("/v1/reddit/monitors/preview", json=payload))
+        return _parse_response(
+            await self._client.post("/v1/reddit/monitors/preview", json=payload)
+        )

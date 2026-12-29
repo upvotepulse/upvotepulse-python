@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "upvotepulse"
-version = "0.1.0"
+version = "0.2.0"
 description = "Official sync and async Python SDK and webhook verifier for the UpvotePulse read-only Reddit public data and monitoring API."
 readme = "README.md"
 license = { text = "MIT" }
